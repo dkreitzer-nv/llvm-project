@@ -713,6 +713,51 @@ void Scheduler::startSchedulingAssignment(hlfir::RegionAssignOp assign,
                                 assignEvaluateEffects);
 }
 
+/// Is \p region the RHS of an assignment that is not nested in any other
+/// construct, and does it only yield the result of a function reference
+/// (a fresh temporary filled by fir.save_result inside the region)?
+/// The function reference is evaluated once, before the assignment. The
+/// temporary is not visible to anything else, and cannot be modified by a user
+/// defined assignment (the RHS dummy is INTENT(IN) or VALUE), so neither the
+/// evaluation nor the yielded value can conflict with the assignment, and there
+/// is no need to save the value.
+static bool
+isStandaloneFunctionResultRHS(mlir::Region &region,
+                              hlfir::OrderedAssignmentTreeOpInterface root) {
+  auto regionAssign =
+      mlir::dyn_cast<hlfir::RegionAssignOp>(root.getOperation());
+  if (!regionAssign || &regionAssign.getRhsRegion() != &region ||
+      regionAssign.getUserDefinedAssignment().empty())
+    return false;
+  mlir::OpOperand *yielded = getYieldedEntity(region);
+  if (!yielded)
+    return false;
+  mlir::Value storage = getStorageSource(yielded->get());
+  auto alloca = storage.getDefiningOp<fir::AllocaOp>();
+  if (!alloca || region.isAncestor(alloca->getParentRegion()))
+    return false;
+  // The temporary must be filled by a fir.save_result in the region, must not
+  // be used by anything outside the region other than the declare of the
+  // temporary, and the region must only contain operations that are evaluated
+  // eagerly (no hlfir.elemental or other lazy expression).
+  bool hasSaveResult = false;
+  for (mlir::Operation &op : region.getOps()) {
+    if (auto saveResult = mlir::dyn_cast<fir::SaveResultOp>(op)) {
+      if (getStorageSource(saveResult.getMemref()) == storage)
+        hasSaveResult = true;
+      continue;
+    }
+    if (mlir::isa<hlfir::ElementalOp, hlfir::ElementalAddrOp>(op))
+      return false;
+  }
+  if (!hasSaveResult)
+    return false;
+  for (mlir::Operation *user : alloca->getUsers())
+    if (!region.isAncestor(user->getParentRegion()))
+      return false;
+  return true;
+}
+
 void Scheduler::saveEvaluationIfConflict(mlir::Region &yieldRegion,
                                          bool leafRegionsMayOnlyRead,
                                          bool yieldIsImplicitRead,
@@ -721,6 +766,10 @@ void Scheduler::saveEvaluationIfConflict(mlir::Region &yieldRegion,
   // value will be used when evaluating the current assignment and this has
   // no effects in the current assignment evaluation.
   if (regionStates[&yieldRegion].saved)
+    return;
+  // Avoid copying the result of a function reference only used as the RHS of
+  // a user defined assignment.
+  if (isStandaloneFunctionResultRHS(yieldRegion, root))
     return;
   llvm::SmallVector<hlfir::DetailedEffectInstance> effects;
   gatherMemoryEffects(yieldRegion, leafRegionsMayOnlyRead, effects);

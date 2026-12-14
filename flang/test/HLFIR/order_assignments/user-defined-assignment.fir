@@ -192,3 +192,64 @@ func.func private @user_assign_box(!fir.class<!fir.type<sometype>>, !fir.box<!fi
 // CHECK:           hlfir.end_associate %[[VAL_3]]#1, %[[VAL_3]]#2 : !fir.ref<!fir.type<sometype>>, i1
 // CHECK:           return
 // CHECK:         }
+
+// The RHS is the result of a function reference (no finalization involved).
+// The temporary holding the result is only visible to the RHS region, so the
+// user defined assignment cannot modify it, and no copy must be made.
+func.func @test_func_result_rhs_not_saved(%arg0: !fir.ref<!fir.type<_QMmTt{x:i32}>>) {
+  %0 = fir.alloca !fir.type<_QMmTt{x:i32}> {bindc_name = ".result"}
+  hlfir.region_assign {
+    %1 = fir.call @new_t() : () -> !fir.type<_QMmTt{x:i32}>
+    fir.save_result %1 to %0 : !fir.type<_QMmTt{x:i32}>, !fir.ref<!fir.type<_QMmTt{x:i32}>>
+    %2:2 = hlfir.declare %0 uniq_name(".tmp.func_result") : (!fir.ref<!fir.type<_QMmTt{x:i32}>>) -> (!fir.ref<!fir.type<_QMmTt{x:i32}>>, !fir.ref<!fir.type<_QMmTt{x:i32}>>)
+    hlfir.yield %2#0 : !fir.ref<!fir.type<_QMmTt{x:i32}>>
+  } to {
+    hlfir.yield %arg0 : !fir.ref<!fir.type<_QMmTt{x:i32}>>
+  } user_defined_assign (%arg1: !fir.ref<!fir.type<_QMmTt{x:i32}>>) to (%arg2: !fir.ref<!fir.type<_QMmTt{x:i32}>>) {
+    fir.call @t_assign(%arg2, %arg1) : (!fir.ref<!fir.type<_QMmTt{x:i32}>>, !fir.ref<!fir.type<_QMmTt{x:i32}>>) -> ()
+  }
+  return
+}
+func.func private @new_t() -> !fir.type<_QMmTt{x:i32}>
+func.func private @t_assign(!fir.ref<!fir.type<_QMmTt{x:i32}>>, !fir.ref<!fir.type<_QMmTt{x:i32}>>) -> ()
+
+// CHECK-LABEL:   func.func @test_func_result_rhs_not_saved(
+// CHECK-SAME:      %[[ARG0:.*]]: !fir.ref<!fir.type<_QMmTt{x:i32}>>) {
+// CHECK:           %[[ALLOCA:.*]] = fir.alloca !fir.type<_QMmTt{x:i32}>
+// CHECK:           %[[RES:.*]] = fir.call @new_t() : () -> !fir.type<_QMmTt{x:i32}>
+// CHECK:           fir.save_result %[[RES]] to %[[ALLOCA]]
+// CHECK:           %[[TMP:.*]]:2 = hlfir.declare %[[ALLOCA]] uniq_name(".tmp.func_result")
+// CHECK-NOT:       hlfir.as_expr
+// CHECK-NOT:       hlfir.associate
+// CHECK:           fir.call @t_assign(%[[ARG0]], %[[TMP]]#0)
+// CHECK-NOT:       hlfir.end_associate
+// CHECK:           return
+
+// Same as above, but the temporary holding the function result is also used
+// outside of the RHS region. A user defined assignment (that may write to
+// anything not passed as an argument, and is not known to be INTENT(IN) for
+// this other use) could observe or change it, so the value must be saved.
+func.func @test_func_result_rhs_escaping_saved(%arg0: !fir.ref<!fir.type<_QMmTt{x:i32}>>) {
+  %0 = fir.alloca !fir.type<_QMmTt{x:i32}> {bindc_name = ".result"}
+  fir.call @t_use(%0) : (!fir.ref<!fir.type<_QMmTt{x:i32}>>) -> ()
+  hlfir.region_assign {
+    %1 = fir.call @new_t() : () -> !fir.type<_QMmTt{x:i32}>
+    fir.save_result %1 to %0 : !fir.type<_QMmTt{x:i32}>, !fir.ref<!fir.type<_QMmTt{x:i32}>>
+    %2:2 = hlfir.declare %0 uniq_name(".tmp.func_result") : (!fir.ref<!fir.type<_QMmTt{x:i32}>>) -> (!fir.ref<!fir.type<_QMmTt{x:i32}>>, !fir.ref<!fir.type<_QMmTt{x:i32}>>)
+    hlfir.yield %2#0 : !fir.ref<!fir.type<_QMmTt{x:i32}>>
+  } to {
+    hlfir.yield %arg0 : !fir.ref<!fir.type<_QMmTt{x:i32}>>
+  } user_defined_assign (%arg1: !fir.ref<!fir.type<_QMmTt{x:i32}>>) to (%arg2: !fir.ref<!fir.type<_QMmTt{x:i32}>>) {
+    fir.call @t_assign(%arg2, %arg1) : (!fir.ref<!fir.type<_QMmTt{x:i32}>>, !fir.ref<!fir.type<_QMmTt{x:i32}>>) -> ()
+  }
+  return
+}
+func.func private @t_use(!fir.ref<!fir.type<_QMmTt{x:i32}>>) -> ()
+
+// CHECK-LABEL:   func.func @test_func_result_rhs_escaping_saved(
+// CHECK:           fir.call @new_t()
+// CHECK:           %[[TMP2:.*]]:2 = hlfir.declare {{.*}} uniq_name(".tmp.func_result")
+// CHECK:           %[[EXPR:.*]] = hlfir.as_expr %[[TMP2]]#0
+// CHECK:           %[[ASSOC:.*]]:3 = hlfir.associate %[[EXPR]] uniq_name(".tmp.assign")
+// CHECK:           fir.call @t_assign(%{{.*}}, %[[ASSOC]]#0)
+// CHECK:           hlfir.end_associate %[[ASSOC]]#1, %[[ASSOC]]#2

@@ -169,6 +169,50 @@ hlfir::DetailedEffectInstance::getArrayWriteEffect(mlir::OpOperand *array) {
 
 namespace {
 
+/// Class to represent conflicts between several accesses (effects) to a memory
+/// location (read after write, write after write).
+struct ConflictKind {
+  enum Kind {
+    // None: The effects are not affecting the same memory location, or they are
+    // all reads.
+    None,
+    // Aligned: There are both read and write effects affecting the same memory
+    // location, but it is known that these effects are all accessing the memory
+    // location element by element in array order. This means the conflict does
+    // not introduce loop-carried dependencies.
+    Aligned,
+    // Any: There may be both read and write effects affecting the same memory
+    // in any way.
+    Any
+  };
+  Kind kind;
+
+  ConflictKind(Kind k) : kind(k) {}
+
+  static ConflictKind none() { return ConflictKind(None); }
+  static ConflictKind aligned() { return ConflictKind(Aligned); }
+  static ConflictKind any() { return ConflictKind(Any); }
+
+  bool isNone() const { return kind == None; }
+  bool isAligned() const { return kind == Aligned; }
+  bool isAny() const { return kind == Any; }
+
+  // Merge conflicts:
+  // none || none -> none
+  // aligned || <not any> -> aligned
+  // any || _ -> any
+  ConflictKind operator||(const ConflictKind &other) const {
+    if (kind == Any || other.kind == Any)
+      return any();
+    if (kind == Aligned || other.kind == Aligned)
+      return aligned();
+    return none();
+  }
+};
+} // namespace
+
+namespace {
+
 /// Structure that is in charge of building the schedule. For each
 /// hlfir.region_assign inside an ordered assignment tree, it is walked through
 /// the parent operations and their "leaf" regions (that contain expression
@@ -251,6 +295,12 @@ private:
   /// sections whose subscripts are not the same SSA value (e.g. when CSE
   /// could not merge loads across the LHS and RHS regions of a WHERE).
   bool haveTheSameValue(mlir::Value v1, mlir::Value v2);
+
+  /// Could there be any read or write in effectsA on a variable written to in
+  /// effectsB, or any read in effectsB on a variable written to in effectsA?
+  /// Uses haveTheSameValue to recognize identical array sections.
+  ConflictKind conflict(llvm::ArrayRef<hlfir::DetailedEffectInstance> effectsA,
+                        llvm::ArrayRef<hlfir::DetailedEffectInstance> effectsB);
 
   /// Root of the ordered assignment tree being scheduled.
   hlfir::OrderedAssignmentTreeOpInterface root;
@@ -478,50 +528,6 @@ static mlir::Value getStorageSource(mlir::Value var) {
   return source;
 }
 
-namespace {
-
-/// Class to represent conflicts between several accesses (effects) to a memory
-/// location (read after write, write after write).
-struct ConflictKind {
-  enum Kind {
-    // None: The effects are not affecting the same memory location, or they are
-    // all reads.
-    None,
-    // Aligned: There are both read and write effects affecting the same memory
-    // location, but it is known that these effects are all accessing the memory
-    // location element by element in array order. This means the conflict does
-    // not introduce loop-carried dependencies.
-    Aligned,
-    // Any: There may be both read and write effects affecting the same memory
-    // in any way.
-    Any
-  };
-  Kind kind;
-
-  ConflictKind(Kind k) : kind(k) {}
-
-  static ConflictKind none() { return ConflictKind(None); }
-  static ConflictKind aligned() { return ConflictKind(Aligned); }
-  static ConflictKind any() { return ConflictKind(Any); }
-
-  bool isNone() const { return kind == None; }
-  bool isAligned() const { return kind == Aligned; }
-  bool isAny() const { return kind == Any; }
-
-  // Merge conflicts:
-  // none || none -> none
-  // aligned || <not any> -> aligned
-  // any || _ -> any
-  ConflictKind operator||(const ConflictKind &other) const {
-    if (kind == Any || other.kind == Any)
-      return any();
-    if (kind == Aligned || other.kind == Aligned)
-      return aligned();
-    return none();
-  }
-};
-} // namespace
-
 /// Could there be any read or write in effectsA on a variable written to in
 /// effectsB?
 static ConflictKind anyRAWorWAW(
@@ -580,22 +586,6 @@ static ConflictKind anyRAWorWAW(
         }
     }
   return result;
-}
-
-/// Could there be any read or write in effectsA on a variable written to in
-/// effectsB, or any read in effectsB on a variable written to in effectsA?
-static ConflictKind conflict(
-    llvm::ArrayRef<hlfir::DetailedEffectInstance> effectsA,
-    llvm::ArrayRef<hlfir::DetailedEffectInstance> effectsB,
-    fir::ArraySectionAnalyzer::ValueEquivalenceCallback areKnownEquivalent) {
-  fir::AliasAnalysis aliasAnalysis;
-  // (RAW || WAW) || (WAR || WAW).
-  ConflictKind result =
-      anyRAWorWAW(effectsA, effectsB, aliasAnalysis, areKnownEquivalent);
-  if (result.isAny())
-    return result;
-  return result ||
-         anyRAWorWAW(effectsB, effectsA, aliasAnalysis, areKnownEquivalent);
 }
 
 /// Could there be any write effects in "effects" affecting memory storages
@@ -699,6 +689,22 @@ bool Scheduler::haveTheSameValue(mlir::Value v1, mlir::Value v2) {
       mlir::OperationEquivalence::Flags::IgnoreLocations);
 }
 
+ConflictKind
+Scheduler::conflict(llvm::ArrayRef<hlfir::DetailedEffectInstance> effectsA,
+                    llvm::ArrayRef<hlfir::DetailedEffectInstance> effectsB) {
+  fir::AliasAnalysis aliasAnalysis;
+  auto areKnownEquivalent = [this](mlir::Value v1, mlir::Value v2) {
+    return haveTheSameValue(v1, v2);
+  };
+  // (RAW || WAW) || (WAR || WAW).
+  ConflictKind result =
+      anyRAWorWAW(effectsA, effectsB, aliasAnalysis, areKnownEquivalent);
+  if (result.isAny())
+    return result;
+  return result ||
+         anyRAWorWAW(effectsB, effectsA, aliasAnalysis, areKnownEquivalent);
+}
+
 void Scheduler::startSchedulingAssignment(hlfir::RegionAssignOp assign,
                                           bool leafRegionsMayOnlyRead) {
   gatherAssignEffects(assign, leafRegionsMayOnlyRead, assignEffects);
@@ -746,10 +752,7 @@ void Scheduler::saveEvaluationIfConflict(mlir::Region &yieldRegion,
                    << "\n";);
     saveEvaluation(yieldRegion, effects, /*anyWrite=*/true);
   } else {
-    auto sameValue = [&](mlir::Value v1, mlir::Value v2) {
-      return haveTheSameValue(v1, v2);
-    };
-    ConflictKind conflictKind = conflict(effects, assignEffects, sameValue);
+    ConflictKind conflictKind = conflict(effects, assignEffects);
     if (conflictKind.isAny()) {
       // Region that conflicts with the current assignments must be fully
       // evaluated and saved before doing the assignment (Note that it may
@@ -762,7 +765,7 @@ void Scheduler::saveEvaluationIfConflict(mlir::Region &yieldRegion,
         pendingAlignedRegions.push_back(&yieldRegion);
 
       if (evaluationsMayConflict &&
-          !conflict(effects, assignEvaluateEffects, sameValue).isNone()) {
+          !conflict(effects, assignEvaluateEffects).isNone()) {
         // If evaluations of the assignment may conflict with the yield
         // evaluations, we have to save yield evaluation.
         // For example, a WHERE mask might be written by the masked assignment
@@ -834,16 +837,9 @@ bool Scheduler::canFuseAssignmentWithPreviousRun() {
   if (savedAnyRegionForCurrentAssignment || schedule.empty())
     return false;
   auto &previousRunEffects = schedule.back().memoryEffects;
-  // Array sections whose subscripts are different SSA values that are known to
-  // be equal (e.g. distinct constants) are still identical sections.
-  auto sameValue = [&](mlir::Value v1, mlir::Value v2) {
-    return haveTheSameValue(v1, v2);
-  };
-  return !conflict(previousRunEffects, assignEffects, sameValue).isAny() &&
-         !conflict(previousRunEffects, parentEvaluationEffects, sameValue)
-              .isAny() &&
-         !conflict(previousRunEffects, independentEvaluationEffects, sameValue)
-              .isAny();
+  return !conflict(previousRunEffects, assignEffects).isAny() &&
+         !conflict(previousRunEffects, parentEvaluationEffects).isAny() &&
+         !conflict(previousRunEffects, independentEvaluationEffects).isAny();
 }
 
 /// Gather the parents of (not included) \p node in reverse execution order.
